@@ -395,7 +395,7 @@ jobs:
       # Its post step runs after the job's last step and fails the job if
       # a route is open.
       - name: The JavaScript action main and post steps are confined
-        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@cc95cd66706489618c19568a12f7e991520efe02 # v0.6.21
+        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@3fc62c5fcf2f416d8abd21aa4f11cb979616f5b3 # v0.6.22
 
   # The runner's Worker, exempt from the runner-read rule, still ends the
   # process confined left running, and logs so; read as data.
