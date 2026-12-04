@@ -66,6 +66,52 @@ test('opencode or claude with no configuration repository fails in the target jo
   assert.equal(outputs['agent-config-repo'], '');
 });
 
+// A Vibe model the wrapper's legacy check would refuse, so that native mode
+// shows it neither forwards nor checks the fallback.
+const fallback = { AGENT_MODEL: 'provider/fallback' };
+
+test('an explicit config path with no model input selects the native model for each agent', async () => {
+  for (const agent of ['opencode', 'claude', 'vibe']) {
+    const outputs = await target({ ...fallback, AGENT: agent, MODEL_INPUT: '', CONFIG_PATH_INPUT: 'native', AGENT_CONFIG_PATH: 'native' });
+    assert.equal(outputs.model, '', agent);
+    assert.equal(outputs['require-model'], 'true', agent);
+    assert.equal(outputs['agent-config-repo'], 'o/c', agent);
+    assert.equal(outputs['agent-config-path'], 'native', agent);
+    await assert.rejects(target({ AGENT: agent, MODEL_INPUT: '', CONFIG_PATH_INPUT: 'native', AGENT_CONFIG_REPO: '' }),
+      /No agent configuration repository/, agent);
+  }
+  assert.ok(job('target').includes('MODEL_INPUT: ${{ inputs.model }}'));
+  assert.ok(job('target').includes('CONFIG_PATH_INPUT: ${{ inputs.agent-config-path }}'));
+  assert.ok(job('policy').includes("agent-require-model: ${{ needs.target.outputs.require-model == 'true' }}"));
+});
+
+test('callers without native selection keep the legacy model and configuration', async () => {
+  // An explicit model wins over the path, and no or a blank path keeps the
+  // fallback model; AGENT_CONFIG_PATH is the workflow's fallback expression,
+  // forwarded as before.
+  for (const env of [{ MODEL_INPUT: 'p/m', CONFIG_PATH_INPUT: 'p' }, { MODEL_INPUT: '', CONFIG_PATH_INPUT: '' },
+    { MODEL_INPUT: '', CONFIG_PATH_INPUT: ' ', AGENT_CONFIG_PATH: ' ' }]) {
+    for (const agent of ['opencode', 'claude']) {
+      const outputs = await target({ ...env, AGENT: agent });
+      assert.equal(outputs.model, 'p/m', agent);
+      assert.equal(outputs['require-model'], 'false', agent);
+      assert.equal(outputs['agent-config-repo'], 'o/c', agent);
+      assert.equal(outputs['agent-config-path'], env.AGENT_CONFIG_PATH ?? 'p', agent);
+    }
+    const vibe = await target({ ...env, AGENT: 'vibe', AGENT_MODEL: 'devstral-small-latest' });
+    assert.equal(vibe.model, 'devstral-small-latest');
+    assert.equal(vibe['require-model'], 'false');
+    assert.equal(vibe['agent-config-repo'], '');
+    assert.equal(vibe['agent-config-path'], '');
+    await assert.rejects(target({ ...env, ...fallback, AGENT: 'vibe' }), /bare Mistral model name/);
+  }
+  // Base-owned review selection ignores both inputs.
+  const outputs = await review({ MODEL_INPUT: '', CONFIG_PATH_INPUT: 'native' });
+  assert.equal(outputs.model, 'provider/review-model');
+  assert.equal(outputs['require-model'], undefined);
+  assert.equal(outputs['agent-config-path'], '');
+});
+
 // The target job's actual script, with doubles for github-script's globals.
 const script = workflow.split('          script: |\n')[1].split(/\n\n|\n {6}- /)[0]
   .split('\n').map(line => line.replace(/^ {12}/, '')).join('\n');
@@ -120,7 +166,7 @@ async function target(env, { pull = false, caller = { private: false, visibility
     SKILLS: 'false', MAX_REQUESTS: '400', AGENT: 'opencode', AGENT_MODEL: 'p/m', AGENT_RUNNER: '"ubuntu-26.04"',
     INFERENCE_URL: 'http://proxy', INFERENCE_AUDIENCE: 'aud', INFERENCE_REGISTER: 'github-oidc', AGENT_CONFIG_REPO: 'o/c',
     BROKER_URL: 'http://broker', BROKER_AUDIENCE: 'broker-aud',
-    AGENT_CONFIG_PATH: 'p', APPLY_ENVIRONMENT: 'apply', SESSION: 'false', IDLE_MINUTES: '',
+    AGENT_CONFIG_PATH: 'p', MODEL_INPUT: '', CONFIG_PATH_INPUT: '', APPLY_ENVIRONMENT: 'apply', SESSION: 'false', IDLE_MINUTES: '',
     INFERENCE_PROVIDER: '', INFERENCE_API_KEY_SET: 'false', REVIEW_POOL: 'openai',
     REVIEW_POOLS: JSON.stringify({ openai: { agent: 'opencode', model: 'provider/review-model' } }), REVIEW_BOT_IDS: '', ...env,
   };

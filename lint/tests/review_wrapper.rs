@@ -8,10 +8,11 @@ use std::process::{Command, Stdio};
 use yaml_rust2::{Yaml, YamlLoader};
 
 // The review and smoke workflows use a release. Dispatch temporarily pins
-// the main commit that adds the job-limit-derived timeout (agentic-job#5174).
+// a main commit for the job-limit-derived timeout (agentic-job#5174) and
+// native model selection (agentic-job#5085).
 const PIN: &str = "cc95cd66706489618c19568a12f7e991520efe02 # v0.6.21";
 const PROSE_PIN: &str = PIN;
-const DISPATCH_PIN: &str = "592a1f7a5e722f1190677fe748705137d432c435 # from main";
+const DISPATCH_PIN: &str = "e92085cd97d0667aa4ae1286e56f26638e4e5e54 # from main";
 const REVIEW: &str = ".github/workflows/cgwalters-review.yml";
 const DISPATCH: &str = ".github/workflows/cgwalters-agentic-job.yml";
 // Both wrappers' agent job, called by local path.
