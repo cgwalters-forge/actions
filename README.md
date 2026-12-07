@@ -35,6 +35,15 @@ wrapper's variables still default apart). It refuses runs
 from a private repository, so agentic-job's opt-in for private
 repositories stays off. That opt-in admits only the calling repository.
 
+A caller that passes `agent-config-path` and no `model` lets the agent's
+native configuration in that directory of `agent-config-repo` select the
+model (opencode's `opencode.json`, Claude's `.claude/settings.json`, Vibe's
+`config.toml`; agentic-job's
+[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/e92085cd97d0667aa4ae1286e56f26638e4e5e54/docs/workflow.md#agent-configuration-repositories-and-model-names)).
+Neither `AGENT_MODEL` nor deployment.json's model applies then, and the run
+fails rather than use the agent's built-in default. Other callers, and
+reviews, keep their model selection as before.
+
 Each register job and the agent job pass the URL the policy job recorded
 to their tailnet join. An IPv4 address must be the one the join passed
 through, and the configuration is the policy's, unchanged; an `http`
@@ -371,10 +380,10 @@ enables no caller, settings, credentials, admission or live dispatch.
 ### Secondary pull requests
 
 The wrappers need no secondary-specific input. Dispatch pins policy, check
-and apply to agentic-job `592a1f7` for the derived timeout; the event review
-wrapper stays at v0.6.21. The pinned
-[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/592a1f7a5e722f1190677fe748705137d432c435/docs/workflow.md)
-and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/592a1f7a5e722f1190677fe748705137d432c435/docs/safe-outputs.md)
+and apply to agentic-job `e92085c` for the derived timeout and native model
+selection; the event review wrapper stays at v0.6.21. The pinned
+[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/e92085cd97d0667aa4ae1286e56f26638e4e5e54/docs/workflow.md)
+and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/e92085cd97d0667aa4ae1286e56f26638e4e5e54/docs/safe-outputs.md)
 govern this feature, not the older v0.6.11 release plan.
 
 The concrete threat is an agent redirecting a privileged write to another

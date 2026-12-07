@@ -34,7 +34,9 @@
 # What is the deployment's is decided in the target job and nowhere else:
 # an input, else the calling repository's variable of the name the input's
 # description gives, else the default written there (the model and the
-# configuration repository, in deployment/deployment.json). A new repository
+# configuration repository, in deployment/deployment.json), but for the
+# model when a caller gives `agent-config-path` and no `model`: the agent's
+# native configuration there selects it. A new repository
 # therefore sets nothing; a variable is for trying a model without
 # changing this file.
 #
@@ -135,7 +137,7 @@ on:
         type: string
         default: ""
       model:
-        description: "The model, as the proxy serves it (for vibe, a bare Mistral name such as devstral-small-latest); empty: the variable AGENT_MODEL, else our default"
+        description: "The model, as the proxy serves it (for vibe, a bare Mistral name such as devstral-small-latest); empty: the native configuration's if agent-config-path is given, else the variable AGENT_MODEL, else our default"
         type: string
         default: ""
       budget:
@@ -175,7 +177,7 @@ on:
         type: string
         default: ""
       agent-config-path:
-        description: "Path of opencode's configuration there; empty: the variable AGENT_CONFIG_PATH, else ours"
+        description: "Path of the agent's configuration there; empty: the variable AGENT_CONFIG_PATH, else ours. Given with no model input, the native configuration there selects the model, for vibe too"
         type: string
         default: ""
       # agentic-job's provider-key mode (its #740) is refused: with the
@@ -242,6 +244,7 @@ jobs:
       max-requests: ${{ steps.target.outputs.max-requests }}
       runner: ${{ steps.target.outputs.runner }}
       model: ${{ steps.target.outputs.model }}
+      require-model: ${{ steps.target.outputs.require-model }}
       inference-url: ${{ steps.target.outputs.inference-url }}
       inference-audience: ${{ steps.target.outputs.inference-audience }}
       agent-config-repo: ${{ steps.target.outputs.agent-config-repo }}
@@ -310,6 +313,10 @@ jobs:
           INFERENCE_API_KEY_SET: ${{ secrets.INFERENCE_API_KEY != '' }}
           AGENT_CONFIG_REPO: ${{ inputs.agent-config-repo || vars.AGENT_CONFIG_REPO || steps.deployment.outputs.agent-config-repo }}
           AGENT_CONFIG_PATH: ${{ inputs.agent-config-path || vars.AGENT_CONFIG_PATH || 'opencode' }}
+          # The caller's own, before the fallbacks above: whether it chose
+          # native model selection.
+          MODEL_INPUT: ${{ inputs.model }}
+          CONFIG_PATH_INPUT: ${{ inputs.agent-config-path }}
           APPLY_ENVIRONMENT: ${{ inputs.apply-environment || vars.APPLY_ENVIRONMENT }}
         with:
           script: |
@@ -510,17 +517,23 @@ jobs:
             if (!artifactOnly && agent !== 'fake' && !process.env.APPLY_ENVIRONMENT?.trim()) {
               throw new Error('Missing the apply-environment input (or the variable APPLY_ENVIRONMENT)');
             }
-            // The scripted agent has no model and reaches no proxy, and only
-            // opencode has a configuration to fetch: policy is given nothing
-            // it would not use. Every real agent, vibe too, is given the
-            // proxy's root: agentic-job adds the route of the agent's API
-            // (/anthropic, /v1, /mistral/v1) itself. Vibe can now take its
-            // models from a configuration repository's config.toml, but our
-            // default one is opencode's directory, which has none.
+            // The scripted agent has no model and reaches no proxy: policy is
+            // given nothing it would not use. Every real agent, vibe too, is
+            // given the proxy's root: agentic-job adds the route of the
+            // agent's API (/anthropic, /v1, /mistral/v1) itself. Vibe gets a
+            // configuration repository only with native selection below: our
+            // default one is opencode's directory, which has no config.toml.
             const real = agent !== 'fake';
+            // A caller that names its configuration directory and no model
+            // lets the agent's native configuration there select it
+            // (agentic-job#5085), for each real agent: no AGENT_MODEL or
+            // deployment.json fallback, and agentic-job's require-model
+            // refuses a run that would otherwise fall back to the adapter's
+            // own default, a model nobody chose or budgeted for.
+            const native = real && process.env.MODEL_INPUT === '' && process.env.CONFIG_PATH_INPUT.trim() !== '';
             // The default model is opencode's, a provider/model name; the
             // proxy's Mistral route knows only bare names.
-            if (agent === 'vibe' && process.env.AGENT_MODEL.includes('/')) {
+            if (agent === 'vibe' && !native && process.env.AGENT_MODEL.includes('/')) {
               throw new Error(`vibe takes a bare Mistral model name such as devstral-small-latest, not '${process.env.AGENT_MODEL}'`);
             }
             // The budget and the timeout bound a run's cost and time; the
@@ -533,7 +546,8 @@ jobs:
             core.setOutput('agent', agent);
             core.setOutput('max-requests', real ? maxRequests : '0');
             core.setOutput('runner', runner);
-            core.setOutput('model', real ? process.env.AGENT_MODEL : '');
+            core.setOutput('model', real && !native ? process.env.AGENT_MODEL : '');
+            core.setOutput('require-model', String(native));
             // An audience is for the broker's identity token alone:
             // agentic-job refuses one with any other registration. Our
             // broker's audience is the default only with our broker's URL:
@@ -552,8 +566,9 @@ jobs:
             core.setOutput('inference-audience', oidc ? audience : '');
             // No longer a literal here: a renamed step or output must fail
             // now, not run opencode with no configuration. Claude takes the
-            // same repository's CLAUDE.md and, with skills, its skills/.
-            const configured = ['opencode', 'claude'].includes(agent);
+            // same repository's CLAUDE.md and, with skills, its skills/;
+            // vibe only its native configuration.
+            const configured = native || ['opencode', 'claude'].includes(agent);
             if (configured && !process.env.AGENT_CONFIG_REPO) throw new Error('No agent configuration repository: deployment.json gave none');
             core.setOutput('agent-config-repo', configured ? process.env.AGENT_CONFIG_REPO : '');
             core.setOutput('agent-config-path', configured ? process.env.AGENT_CONFIG_PATH : '');
@@ -630,7 +645,7 @@ jobs:
   # on no event here.
   policy:
     needs: target
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@592a1f7a5e722f1190677fe748705137d432c435 # from main
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@e92085cd97d0667aa4ae1286e56f26638e4e5e54 # from main
     # The write scopes are for the notify job alone, which posts the one
     # status comment; the policy job itself downscopes to read. The apply
     # token lets notify post it on an item of another repository, which the
@@ -663,6 +678,8 @@ jobs:
       allow: ${{ inputs.kind == 'review' && needs.target.outputs.review-allow || (inputs.kind == 'fix' && inputs.fix-allow || inputs.allow) }}
       agent: ${{ needs.target.outputs.agent }}
       model: ${{ needs.target.outputs.model }}
+      # Set by the target job only for native model selection, never review.
+      agent-require-model: ${{ needs.target.outputs.require-model == 'true' }}
       agent-config-repo: ${{ needs.target.outputs.agent-config-repo }}
       agent-config-path: ${{ needs.target.outputs.agent-config-path }}
       agent-skills: ${{ needs.target.outputs.skills == 'true' }}
@@ -991,7 +1008,7 @@ jobs:
       actions: read
       id-token: write
     # No secret crosses this boundary.
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@592a1f7a5e722f1190677fe748705137d432c435 # from main
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@e92085cd97d0667aa4ae1286e56f26638e4e5e54 # from main
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -1145,7 +1162,7 @@ jobs:
     # Reviews publish only through checked submit, never through the PAT or
     # as an unbound comment. The reusable apply concludes even on check refusal.
     if: ${{ always() && inputs.kind != 'review' && !inputs.research-artifact-only && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@592a1f7a5e722f1190677fe748705137d432c435 # from main
+    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@e92085cd97d0667aa4ae1286e56f26638e4e5e54 # from main
     # The caller's token for applying, under the generic name both workflows
     # declare: only the apply job reads it, in the environment
     # `apply-environment` names. Named, never inherited. No repository
