@@ -435,7 +435,7 @@ jobs:
           fi
       - name: Prepare the agents and trusted helper
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
-      - uses: cgwalters-forge/actions/secure-host@0fc52be549c1a82c506d1bd2d5f9f0b2aa2a9009 # from main
+      - uses: cgwalters-forge/actions/secure-host@77ee63008b13a7adbb92263fbb6ab81b19f597ea # from main
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
           egress: ${{ steps.host-config.outputs.egress }}
