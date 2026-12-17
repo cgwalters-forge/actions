@@ -217,8 +217,8 @@ test('artifact-only is default-off and admits only research without an apply env
   await assert.rejects(target({ PROFILE: 'research', APPLY_ENVIRONMENT: '' }), /Missing the apply-environment/);
   const outputs = await target({ PROFILE: 'research', RESEARCH_ARTIFACT_ONLY: 'true', APPLY_ENVIRONMENT: '' });
   assert.match(outputs.task, /^Profile: research\./);
-  for (const env of [{ SESSION: 'true' }, { IDLE_MINUTES: '10' }]) {
-    await assert.rejects(target({ PROFILE: 'research', RESEARCH_ARTIFACT_ONLY: 'true', ...env }), /session and idle-minutes are refused/);
+  for (const env of [{ SESSION: 'true' }, { SESSION: 'true', IDLE_MINUTES: '10' }]) {
+    await assert.rejects(target({ PROFILE: 'research', RESEARCH_ARTIFACT_ONLY: 'true', ...env }), /session is not for review or research-artifact-only/);
   }
 });
 
@@ -393,12 +393,26 @@ function job(name) {
   return `\n${workflow.split(`\n  ${name}:\n`)[1].split(/\n {2}[a-z-]+:\n/)[0]}`;
 }
 
-test('listening inputs are refused before provisioning for every profile', async () => {
-  for (const profile of ['implement', 'fix', 'triage', 'research', 'review', 'session']) {
-    for (const env of [{ SESSION: 'true' }, { SESSION: 'true', IDLE_MINUTES: '60' }, { IDLE_MINUTES: '10' }, { IDLE_MINUTES: '0' }]) {
-      await assert.rejects(target({ ...env, PROFILE: profile }, { pull: true, allowPolicyRead: false }),
-        /session and idle-minutes are refused: listening sessions require a separate credential boundary/, `${profile}: ${JSON.stringify(env)}`);
+// A listening run is off by default and admitted for every profile but
+// review; its idle limit is agentic-job's, 1 to 60 minutes.
+test('listening inputs are admitted except for review, within the idle limit', async () => {
+  assert.match(workflow, /\n {6}session:\n {8}description: [^\n]*\n {8}type: boolean\n {8}default: false\n/);
+  assert.match(workflow, /\n {6}idle-minutes:\n {8}description: [^\n]*\n {8}type: string\n {8}default: ""\n/);
+  for (const profile of ['implement', 'fix', 'triage', 'research', 'session']) {
+    for (const env of [{ SESSION: 'true' }, { SESSION: 'true', IDLE_MINUTES: '1' }, { SESSION: 'true', IDLE_MINUTES: '60' }]) {
+      await target({ ...env, PROFILE: profile }, { pull: profile === 'fix' });
     }
+  }
+  for (const env of [{ SESSION: 'true' }, { SESSION: 'true', IDLE_MINUTES: '10' }]) {
+    await assert.rejects(review(env, { pull: true, allowPolicyRead: false }), /session is not for review/, JSON.stringify(env));
+  }
+  for (const IDLE_MINUTES of ['0', '61', '100', '07', '1.5', ' 10', '-1']) {
+    await assert.rejects(target({ SESSION: 'true', IDLE_MINUTES }, { allowPolicyRead: false }),
+      /idle-minutes must be an integer from 1 to 60/, JSON.stringify(IDLE_MINUTES));
+  }
+  for (const profile of ['implement', 'review']) {
+    await assert.rejects(target({ PROFILE: profile, IDLE_MINUTES: '10' }, { pull: true, allowPolicyRead: false }),
+      /idle-minutes requires session/, profile);
   }
   const outputs = await target({});
   for (const name of ['session', 'idle-minutes', 'session-host', 'session-endpoint']) {
@@ -425,15 +439,14 @@ test('provider-key mode is refused before provisioning', async () => {
 });
 
 // A repository-triage session (tracker#1505) is a comment-only analysis
-// run on an issue, with triage's checks; the listener input stays refused.
+// run on an issue, with triage's checks; the listener is a separate input.
 test('kind session is admitted on an issue as a comment-only run', async () => {
   const outputs = await target({ PROFILE: 'session', SKILLS: 'true', AGENT: 'claude' });
   assert.equal(outputs.skills, 'false');
   assert.equal(outputs['max-requests'], '400');
   assert.match(outputs.task, /^Profile: session\. [^\n]*Triage, research and session leave the tree clean and return one add_comment\./);
   await assert.rejects(target({ PROFILE: 'session' }, { pull: true }), /requires an issue, not a pull request/);
-  await assert.rejects(target({ PROFILE: 'session', SESSION: 'true' }), /session and idle-minutes are refused/);
-  await assert.rejects(target({ PROFILE: 'session', IDLE_MINUTES: '10' }), /session and idle-minutes are refused/);
+  await assert.rejects(target({ PROFILE: 'session', IDLE_MINUTES: '10' }), /idle-minutes requires session/);
   await assert.rejects(target({ PROFILE: 'session', AGENT: 'fake' }), /fake is unsupported/);
   await assert.rejects(target({ PROFILE: 'session', MAX_REQUESTS: '1001' }), /max-requests must be/);
   await assert.rejects(target({ PROFILE: 'session', APPLY_ENVIRONMENT: '' }), /Missing the apply-environment/);

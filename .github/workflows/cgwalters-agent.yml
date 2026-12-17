@@ -26,6 +26,12 @@ on:
         description: Prepare bounded advisory inputs after hardening, before run
         type: boolean
         default: false
+      listen:
+        description: >-
+          Admit a caller configuration's `[session] listen = true`; never for a review, prose or
+          research-artifact-only run, whose output can feed a privileged executor
+        type: boolean
+        default: false
       policy:
         description: >-
           `toJSON(needs.policy.outputs)` of the wrapper's policy.yml call: the caller's commit,
@@ -188,18 +194,30 @@ jobs:
           CALLER_PRIVATE: ${{ toJSON(github.event.repository.private) }}
           AGENT_USER: runner
         run: python3 .agentic-job-source/workflow/runner-setup.py admit
-      # The pinned run action uses the job token after the agent runs. An
-      # empty github-token input does not isolate that same-user step.
+      # Whoever attaches to a listening run is the runner's user and can take
+      # this job's token, which is read-only (agentic-job's job contract):
+      # writes stay in apply. The composed configuration can enable listening
+      # whatever the `session` input said, so only a caller's `listen` admits
+      # it; an empty or unknown `review` refuses it too. Policy's
+      # --no-session covers a review already; this keeps it if that moves.
       - name: Admit shared-runner setup and session settings
+        id: admit
         shell: python3 {0}
         env:
           AGENT_HOME: ${{ runner.temp }}/agent-home
+          REVIEW: ${{ fromJSON(inputs.policy).review }}
+          LISTEN: ${{ inputs.listen }}
         run: |
           import os, sys, tomllib
           with open('.agentic-job/config.toml', 'rb') as source:
               config = tomllib.load(source)
-          if config.get('session', {}).get('listen', False) is not False:
-              sys.exit('listening sessions require a separate credential boundary; remove [session] listen from the caller configuration')
+          listen = config.get('session', {}).get('listen', False)
+          if type(listen) is not bool:
+              sys.exit(f'[session] listen must be true or false, not {listen!r}')
+          if listen and (os.environ['LISTEN'] != 'true' or os.environ['REVIEW'] != 'false'):
+              sys.exit('review, prose and research-artifact-only runs do not listen; remove [session] listen from the caller configuration')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'listen={str(listen).lower()}', file=output)
           # Both pinned helpers overlay host.env on HOME. Do not let it redirect setup away from the fixed agent bin.
           home = os.environ['AGENT_HOME']
           host = config.get('host', config.get('sandbox', {}))
@@ -256,16 +274,32 @@ jobs:
               # names its host, keeps that name: agentic-job reaches it as
               # before, and the join does not resolve it.
               mode = 'named' if scheme == 'http' and host.endswith('.ts.net') else 'direct'
+          routes = []
           if mode == 'named':
               # Match the pinned --inference-address contract before the
               # join. It replaces only inference.url, not provider routes.
               if inference.get('register') != 'github-oidc':
                   sys.exit('binding an HTTP .ts.net broker requires inference.register = "github-oidc"; refused before the join')
-              overrides = ', '.join(f'inference.{key}' for key in ('openai-url', 'anthropic-url') if key in inference)
-              if overrides:
-                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {overrides}; remove route overrides to use the broker defaults, or configure the same broker by tailnet IPv4 in the base and route URLs; refused before the join')
+              # Provider routes that already name the broker by its tailnet
+              # IPv4 address need no rewriting: the binding requires that
+              # address to be the one the join resolves, and rewrites only
+              # inference.url to it. Any other route is refused.
+              unbound = []
+              for key in ('openai-url', 'anthropic-url'):
+                  if key not in inference:
+                      continue
+                  route = inference[key]
+                  route = re.fullmatch(r'http://([0-9.]+)(?::[0-9]+)?(?:/\S*)?', route) if isinstance(route, str) else None
+                  try:
+                      routes.append(str(ipaddress.IPv4Address(route[1] if route else '')))
+                  except ValueError:
+                      unbound.append(f'inference.{key}')
+              if unbound:
+                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {", ".join(unbound)}; remove route overrides to use the broker defaults, or name the same broker by its tailnet IPv4 address in the route URLs; refused before the join')
+              if routes:
+                  mode = 'routed'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'url={url}\nhost={host}\nmode={mode}', file=output)
+              print(f'url={url}\nhost={host}\nmode={mode}\nroutes={" ".join(routes)}', file=output)
       # Our one privileged network step, as root before anything of the
       # agent's is on the machine, with the register job's key, which the
       # join spends: whatever is still valid after secure-host is the
@@ -279,6 +313,10 @@ jobs:
           hostname: agentic-job-${{ github.run_id }}-${{ github.run_attempt }}-agent
           proxy: ${{ steps.endpoint.outputs.url }}
           resolve-proxy: ${{ steps.endpoint.outputs.mode != 'direct' }}
+          # A listening run's `tailscale serve` needs an HTTPS certificate,
+          # which Tailscale keeps in its state; under a root-owned parent,
+          # so the runner's user cannot swap the directory.
+          statedir: ${{ steps.admit.outputs.listen == 'true' && '/var/lib/tailscale' || '' }}
       # As prepare's `inference-address` would (prepare runs before the
       # admission, and so before the join): a name's address goes into a
       # job-local copy, which the reachability check and the host's
@@ -292,6 +330,7 @@ jobs:
           URL: ${{ steps.endpoint.outputs.url }}
           HOST: ${{ steps.endpoint.outputs.host }}
           MODE: ${{ steps.endpoint.outputs.mode }}
+          ROUTES: ${{ steps.endpoint.outputs.routes }}
           PROXY: ${{ steps.tailnet.outputs.proxy }}
           ADDRESS: ${{ steps.tailnet.outputs.proxy-address }}
           BINARY: .agentic-job/agentic-job
@@ -300,8 +339,8 @@ jobs:
           META: .agentic-job/meta.json
           REGISTERED: ${{ inputs.inference-address }}
         run: |
-          import json, os, subprocess, sys
-          url, host, mode, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
+          import ipaddress, json, os, re, subprocess, sys
+          url, host, mode, routes, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'ROUTES', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
           # The agent job's: where its register job registered the run,
           # which the run token is for. The register jobs set none.
           registered = os.environ.get('REGISTERED')
@@ -312,17 +351,29 @@ jobs:
                   sys.exit(f'the tailnet join resolved {address!r} for the address {host}')
           elif mode == 'direct':
               address = ''
-          elif mode != 'named':
+          elif mode not in ('named', 'routed'):
               sys.exit(f'unknown inference endpoint mode {mode!r}')
           elif not address:
               sys.exit(f'the tailnet join resolved no address for {host}')
+          # A routed name's provider routes must name the peer the join found.
+          if any(route != address for route in routes.split()):
+              sys.exit(f'the provider routes name {routes}, not {address!r}, where the tailnet join resolved {host}; the run token goes to no other peer')
           if registered is not None and address != registered:
               sys.exit(f'the tailnet join resolved {address!r} for {host}, not {registered!r}, where the run was registered; the run token goes to no other peer')
-          if mode != 'named':
+          if mode not in ('named', 'routed'):
               bound = config
           else:
               os.chmod(binary, 0o755)
-              composed = subprocess.run([binary, 'config', '--from', config, f'--inference-address={address}'], stdout=subprocess.PIPE)
+              # The pinned --inference-address refuses provider routes. A
+              # routed name's routes already name the address: set only
+              # inference.url to it, after the range check it would make.
+              if mode == 'named':
+                  rewrite = f'--inference-address={address}'
+              elif ipaddress.IPv4Address(address) not in ipaddress.IPv4Network('100.64.0.0/10'):
+                  sys.exit(f'the tailnet join resolved {address!r} for {host}, not a tailnet IPv4 address (100.64.0.0/10)')
+              else:
+                  rewrite = '--string=inference.url=' + re.sub(r'(?<=^http://)[A-Za-z0-9.-]+', address, url, count=1)
+              composed = subprocess.run([binary, 'config', '--from', config, rewrite], stdout=subprocess.PIPE)
               if composed.returncode != 0:
                   sys.exit(f'agentic-job refused the address {address} for {host}')
               with open(bound, 'wb') as sink:
@@ -384,7 +435,7 @@ jobs:
           fi
       - name: Prepare the agents and trusted helper
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
-      - uses: cgwalters-forge/actions/secure-host@3fb7d48fa4ca4fb007a20bf15add0306a04ab500 # from main
+      - uses: cgwalters-forge/actions/secure-host@77ee63008b13a7adbb92263fbb6ab81b19f597ea # from main
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
           egress: ${{ steps.host-config.outputs.egress }}

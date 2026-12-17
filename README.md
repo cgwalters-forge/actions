@@ -50,16 +50,17 @@ does not resolve it and the configuration is the policy's, unchanged. A
 URL with userinfo, a `\` or a `%` in its authority is refused before the
 join.
 
-Binding an HTTP `.ts.net` name requires `inference.register = "github-oidc"`
-and no `inference.openai-url` or `inference.anthropic-url`. The pinned
-`agentic-job` rewrites only `inference.url`, so the workflow refuses these
-route overrides before joining or minting a tailnet key, even if they name
-the same broker. Remove the overrides to use the broker's default routes.
-If custom routes are required, configure the same trusted broker's tailnet
-IPv4 address in both `inference.url` and the route URLs, preserving the
-ports and paths. If a provider route uses a different port from
-`inference.url`, list both broker endpoints in `egress.direct`. The
-wrapper then uses those URLs unchanged.
+Binding an HTTP `.ts.net` name requires `inference.register = "github-oidc"`.
+The pinned `agentic-job` rewrites only `inference.url`, and refuses to when
+`inference.openai-url` or `inference.anthropic-url` is set. A route that
+names the broker by an `http` tailnet IPv4 address needs no rewriting: the
+join must resolve the name to every route's address, and the job-local
+copy then sets only `inference.url` to it (`config --string`), within
+the tailnet's 100.64.0.0/10. Any other route override is refused before
+joining or minting a tailnet key. Remove the overrides to use the
+broker's default routes, or configure the broker's IPv4 address in
+`inference.url` too. If a provider route uses a different port from
+`inference.url`, list both broker endpoints in `egress.direct`.
 
 A repository gets agent runs with the workflow below, a bounds file at
 `.github/agentic-job/dispatch.toml` (and `fix.toml` for the `fix` kind), a
@@ -87,8 +88,7 @@ Before adopting v0.6.5, callers must migrate every bounds file (`allow`,
 selectors at the top level; exactly one forge section is required.
 Policy calls also require `actions: read` in the caller's permissions.
 
-Both wrappers pin agentic-job release v0.6.13 by commit (`4439980`), with
-the version beside the pin so the release train can find it. It carries the
+Both wrappers adopted agentic-job v0.6.13 at commit `4439980`. It carries the
 outside-host control probe retry (agentic-job#3227) and the `own_author`
 push bound (agentic-job#3164), which tracker's fix runs need for pull
 requests the bot authored.
@@ -154,10 +154,9 @@ callers. It covers the shared agent job's steps and check's input, not the
 tailnet join, registration or apply, which only real runs exercise.
 
 The dispatch wrapper refuses these inputs before anything is provisioned:
-`session` (and `idle-minutes`), `inference-register:
-api-key`, `inference-provider` and an `INFERENCE_API_KEY`. The inputs stay
-declared so a caller passing them gets that message. The scripted agent
-`fake` stays unsupported. Upstream's own admission refuses a configuration
+`inference-register: api-key`, `inference-provider` and an
+`INFERENCE_API_KEY`. The inputs stay declared so a caller passing them gets
+that message. The scripted agent `fake` stays unsupported. Upstream's own admission refuses a configuration
 with `[mcp]` or `api-key`. ACP's `[child-agent]`
 (`acp-experiment`) is also unsupported under the pinned runner-only
 implementation. To avoid joining the tailnet, minting a key and registering
@@ -201,13 +200,26 @@ verification and self-pin lint policy remain outstanding.
 
 ### Session limitations
 
-The dispatch wrapper does not forward `session` or `idle-minutes`, and the
-shared agent job rejects `[session] listen = true` in the policy-prepared
-configuration before joining the tailnet or setting up the listener. The
-pinned action checks repository visibility with the job token after the
-agent runs. Leaving the agent's token input empty would neither isolate that
-same-user step nor support authenticated coordinator reads. Listening needs
-a separate credential boundary and a supported coordinator read path.
+A listening run (agentic-job's `specs/session.md`) is off by default. The
+dispatch wrapper forwards `session: true` and `idle-minutes` (1 to 60,
+empty for agentic-job's 10) to policy, except for `review` and
+`research-artifact-only`, for which the target job refuses them. A caller's
+configuration can set `[session] listen = true` instead, and must in either
+case name `operators`, `origins` and optionally `capability` in its
+`[session]` table; the default hosted.toml names none. The tailnet needs
+HTTPS certificates enabled, and a `capability` grant's source must not
+include the tag the runners join with, or another job could attach. The
+agent job then keeps its tailnet state in a root-only directory, where
+Tailscale keeps the listener's certificate. Setup prints the `wss://`
+endpoint in the agent job's log; the wrapper does not post it to the issue.
+
+Whoever attaches is the runner's user and can take what the agent job
+holds: its read-only job token, which the pinned action also uses after the
+agent exits, as agentic-job's job contract expects. The agent job has no
+write scope, and every write waits for the checked apply. The shared agent
+job refuses `[session] listen = true` before joining the tailnet unless its
+caller passes `listen`, which the dispatch wrapper does except for review
+and `research-artifact-only` and the review wrapper never does.
 
 `kind: session` is not that listener. It is a repository-triage run
 (tracker#1505): one pass over the target repository, started from an
@@ -217,10 +229,13 @@ The wrapper sends it through the triage path unchanged: policy's
 `add_comment`, `noop`, `missing_tool` and `missing_data` against the
 caller's `allow` file, at most 3 outputs; the checked apply; and the
 caller's `budget` and `max-requests` (defaults 500 AIC and 400 requests,
-requests at most 1000), the 75-minute timeout and the broker's aggregate
+requests at most 1000), the dispatch agent timeout and the broker's aggregate
 limits. A session needs no other
-caller setting than adding `session` to its `kind` choices, and the
-`session` boolean stays refused with it.
+caller setting than adding `session` to its `kind` choices; the `session`
+boolean, above, also makes it listen.
+
+Dispatch leaves the agent timeout to agentic-job#5174: half the agent job's
+limit (currently 180 minutes out of 360). The job's own limit is unchanged.
 
 Ordinary triage requires an issue and hands back only those four outputs.
 `triage-outputs-from-allow: true` (off by default, and triage only) lets
@@ -301,7 +316,8 @@ The concrete threat is posting attacker-controlled supervisor requests as the
 bot before the trusted executor admits them. The caller-owned boolean
 `research-artifact-only` defaults to **false** and is accepted only with
 `kind: research`. It rejects implement, triage, fix, review and repository
-sessions; the `session` listener and `idle-minutes` remain refused too.
+sessions, and a listener, whether from the `session` input or the caller
+configuration's `[session] listen`.
 The existing pinned policy/run/check path still enforces the caller's bounds,
 analysis-only tree and three-output ceiling. No supervisor decoder, admission,
 cap or ledger logic moves here.
@@ -355,9 +371,9 @@ enables no caller, settings, credentials, admission or live dispatch.
 ### Secondary pull requests
 
 The wrappers need no secondary-specific input. Policy, check and apply all
-pin agentic-job v0.6.20 (`489c69d`); its
-[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/818befc5ad0463a59f0706bacd294ce63ed1e12e/docs/workflow.md)
-and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/818befc5ad0463a59f0706bacd294ce63ed1e12e/docs/safe-outputs.md)
+pin agentic-job v0.6.24; its
+[workflow contract](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/workflow.md)
+and [safe-output contract](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/safe-outputs.md)
 govern this feature, not the older v0.6.11 release plan.
 
 The concrete threat is an agent redirecting a privileged write to another
@@ -501,7 +517,7 @@ them into the verdict comment. The policy call requests them with
 more, as [this repository's](workflow/review.toml) do; with older bounds the
 policy job refuses every review. `REVIEW_HISTORY=true` gives the agent the
 pull request's earlier reviews as untrusted data
-([upstream](https://github.com/cgwalters-forge/agentic-job/blob/818befc5ad0463a59f0706bacd294ce63ed1e12e/docs/review.md#review-history)).
+([upstream](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/review.md#review-history)).
 The shared task describes both inline findings and review history.
 
 Keep approval requirements separate from workflow completion. Do not enroll
@@ -553,7 +569,7 @@ its review kind uses separate literal commit-pinned steps.
 ### Advisory prose (default off)
 
 The independent `prose-*` chain in the review wrapper uses agentic-job
-**v0.6.15**, commit `818befc5ad0463a59f0706bacd294ce63ed1e12e`, for policy,
+**v0.6.23**, commit `597ef5d517f7141584dad949e29ca3b35b82b212`, for policy,
 prepare/run, check and apply. Its policy binary, source actions and publishing
 workflows must stay at that one commit. The main verdict composition retains
 its independently matched pins and runner-user setup described above; the
@@ -661,8 +677,8 @@ checklist, stale preparation heads, noop, structured output bounds, immutable
 pins and isolation of the main dependency graph. They do not prove model
 quality, live availability/pricing, broker admission, ephemeral-runner isolation
 or live GitHub publication. Run `node --test workflow/prose.test.mjs` and
-`just test-lint`. Set `AGENTIC_JOB_PROSE_BINARY` to the SHA-256-verified v0.6.15
-release binary when running the Node suite to include the real policy/collect/
+`just test-lint`. Set `AGENTIC_JOB_PROSE_BINARY` to the SHA-256-verified v0.6.23
+release binary when running that test file to include the real policy/collect/
 check API fixture. The matching source's `cargo test --locked -p safe-outputs
 advisory` covers publisher stale-head rechecks and bounded publication with fake
 forge responses. No live inference or write smoke test is part of local
@@ -719,9 +735,8 @@ approval. Review dispatch therefore has a closed contract:
   Policy receives that expected head and checks it again. The hosted
   sandbox gets no GitHub token or provider key; the pinned runner fetches
   the exact head as data inside that sandbox, never as a privileged
-  checkout. Reviews are capped at 150 inference requests, 500 AIC and 75
-  minutes through policy; the agent job retains its existing
-  outer timeout. Broker aggregate limits still apply.
+  checkout. Reviews are capped at 150 inference requests, 500 AIC and half
+  the agent job's limit through policy. Broker aggregate limits still apply.
 
 Publication remains off unless `AGENT_REAL_REVIEWS=true`. Only a successful
 agent and successful check with APPROVE or CHANGES reach `review submit`;
@@ -750,7 +765,7 @@ legacy removal or rollout is part of this change.
 
 A review run can also classify a draft for agent-board's pass, following
 agentic-job's
-[draft classifier reviews](https://github.com/cgwalters-forge/agentic-job/blob/818befc5ad0463a59f0706bacd294ce63ed1e12e/docs/review.md#draft-classifier-reviews).
+[draft classifier reviews](https://github.com/cgwalters-forge/agentic-job/blob/597ef5d517f7141584dad949e29ca3b35b82b212/docs/review.md#draft-classifier-reviews).
 The threat is laundering agent prose, an ordinary review or an implementation
 run into a checked quick classification by attaching the trusted writer job
 name, so this is off unless the caller passes `review-draft-classifier: true`.

@@ -54,7 +54,7 @@ jobs:
           (github.event.pull_request.user.type == 'Bot' && startsWith(vars.REVIEW_BOT_IDS, '[') &&
             contains(fromJSON(vars.REVIEW_BOT_IDS || '[]'), github.event.pull_request.user.id)))) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/review')))
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     permissions:
       actions: read
       contents: read
@@ -216,16 +216,32 @@ jobs:
               # names its host, keeps that name: agentic-job reaches it as
               # before, and the join does not resolve it.
               mode = 'named' if scheme == 'http' and host.endswith('.ts.net') else 'direct'
+          routes = []
           if mode == 'named':
               # Match the pinned --inference-address contract before the
               # join. It replaces only inference.url, not provider routes.
               if inference.get('register') != 'github-oidc':
                   sys.exit('binding an HTTP .ts.net broker requires inference.register = "github-oidc"; refused before the join')
-              overrides = ', '.join(f'inference.{key}' for key in ('openai-url', 'anthropic-url') if key in inference)
-              if overrides:
-                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {overrides}; remove route overrides to use the broker defaults, or configure the same broker by tailnet IPv4 in the base and route URLs; refused before the join')
+              # Provider routes that already name the broker by its tailnet
+              # IPv4 address need no rewriting: the binding requires that
+              # address to be the one the join resolves, and rewrites only
+              # inference.url to it. Any other route is refused.
+              unbound = []
+              for key in ('openai-url', 'anthropic-url'):
+                  if key not in inference:
+                      continue
+                  route = inference[key]
+                  route = re.fullmatch(r'http://([0-9.]+)(?::[0-9]+)?(?:/\S*)?', route) if isinstance(route, str) else None
+                  try:
+                      routes.append(str(ipaddress.IPv4Address(route[1] if route else '')))
+                  except ValueError:
+                      unbound.append(f'inference.{key}')
+              if unbound:
+                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {", ".join(unbound)}; remove route overrides to use the broker defaults, or name the same broker by its tailnet IPv4 address in the route URLs; refused before the join')
+              if routes:
+                  mode = 'routed'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'url={url}\nhost={host}\nmode={mode}', file=output)
+              print(f'url={url}\nhost={host}\nmode={mode}\nroutes={" ".join(routes)}', file=output)
       # Before minting, so that the agent job's expiry check errs early.
       - name: The key's mint time
         id: minted
@@ -253,6 +269,7 @@ jobs:
           URL: ${{ steps.endpoint.outputs.url }}
           HOST: ${{ steps.endpoint.outputs.host }}
           MODE: ${{ steps.endpoint.outputs.mode }}
+          ROUTES: ${{ steps.endpoint.outputs.routes }}
           PROXY: ${{ steps.tailnet.outputs.proxy }}
           ADDRESS: ${{ steps.tailnet.outputs.proxy-address }}
           BINARY: ${{ runner.temp }}/agentic-job/agentic-job
@@ -260,8 +277,8 @@ jobs:
           BOUND: ${{ runner.temp }}/agentic-job/register.toml
           META: ""
         run: |
-          import json, os, subprocess, sys
-          url, host, mode, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
+          import ipaddress, json, os, re, subprocess, sys
+          url, host, mode, routes, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'ROUTES', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
           # The agent job's: where its register job registered the run,
           # which the run token is for. The register jobs set none.
           registered = os.environ.get('REGISTERED')
@@ -272,17 +289,29 @@ jobs:
                   sys.exit(f'the tailnet join resolved {address!r} for the address {host}')
           elif mode == 'direct':
               address = ''
-          elif mode != 'named':
+          elif mode not in ('named', 'routed'):
               sys.exit(f'unknown inference endpoint mode {mode!r}')
           elif not address:
               sys.exit(f'the tailnet join resolved no address for {host}')
+          # A routed name's provider routes must name the peer the join found.
+          if any(route != address for route in routes.split()):
+              sys.exit(f'the provider routes name {routes}, not {address!r}, where the tailnet join resolved {host}; the run token goes to no other peer')
           if registered is not None and address != registered:
               sys.exit(f'the tailnet join resolved {address!r} for {host}, not {registered!r}, where the run was registered; the run token goes to no other peer')
-          if mode != 'named':
+          if mode not in ('named', 'routed'):
               bound = config
           else:
               os.chmod(binary, 0o755)
-              composed = subprocess.run([binary, 'config', '--from', config, f'--inference-address={address}'], stdout=subprocess.PIPE)
+              # The pinned --inference-address refuses provider routes. A
+              # routed name's routes already name the address: set only
+              # inference.url to it, after the range check it would make.
+              if mode == 'named':
+                  rewrite = f'--inference-address={address}'
+              elif ipaddress.IPv4Address(address) not in ipaddress.IPv4Network('100.64.0.0/10'):
+                  sys.exit(f'the tailnet join resolved {address!r} for {host}, not a tailnet IPv4 address (100.64.0.0/10)')
+              else:
+                  rewrite = '--string=inference.url=' + re.sub(r'(?<=^http://)[A-Za-z0-9.-]+', address, url, count=1)
+              composed = subprocess.run([binary, 'config', '--from', config, rewrite], stdout=subprocess.PIPE)
               if composed.returncode != 0:
                   sys.exit(f'agentic-job refused the address {address} for {host}')
               with open(bound, 'wb') as sink:
@@ -344,7 +373,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -393,7 +422,7 @@ jobs:
   apply:
     needs: [policy, agent, check, submit]
     if: ${{ !cancelled() && needs.policy.result == 'success' && needs.submit.outputs.review-url == '' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     secrets:
       SAFE_OUTPUTS_PAT: ${{ secrets.SAFE_OUTPUTS_PAT }}
     permissions:
@@ -477,7 +506,7 @@ jobs:
   prose-policy:
     needs: [policy, prose-config]
     if: ${{ needs.policy.outputs.admitted == 'true' && needs.prose-config.outputs.enabled == 'true' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     permissions:
       contents: read
       actions: read
@@ -530,7 +559,7 @@ jobs:
           BINARY: ${{ needs.prose-policy.outputs.binary-artifact-id }}
           POLICY: ${{ needs.prose-policy.outputs.policy-artifact-id }}
         run: |
-          [[ "$SOURCE_REPOSITORY" == cgwalters-forge/agentic-job && "$SOURCE_SHA" == 818befc5ad0463a59f0706bacd294ce63ed1e12e ]] || exit 1
+          [[ "$SOURCE_REPOSITORY" == cgwalters-forge/agentic-job && "$SOURCE_SHA" == 597ef5d517f7141584dad949e29ca3b35b82b212 ]] || exit 1
           [[ "$BINARY" =~ ^[1-9][0-9]*$ && "$POLICY" =~ ^[1-9][0-9]*$ ]] || exit 1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -587,16 +616,32 @@ jobs:
               # names its host, keeps that name: agentic-job reaches it as
               # before, and the join does not resolve it.
               mode = 'named' if scheme == 'http' and host.endswith('.ts.net') else 'direct'
+          routes = []
           if mode == 'named':
               # Match the pinned --inference-address contract before the
               # join. It replaces only inference.url, not provider routes.
               if inference.get('register') != 'github-oidc':
                   sys.exit('binding an HTTP .ts.net broker requires inference.register = "github-oidc"; refused before the join')
-              overrides = ', '.join(f'inference.{key}' for key in ('openai-url', 'anthropic-url') if key in inference)
-              if overrides:
-                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {overrides}; remove route overrides to use the broker defaults, or configure the same broker by tailnet IPv4 in the base and route URLs; refused before the join')
+              # Provider routes that already name the broker by its tailnet
+              # IPv4 address need no rewriting: the binding requires that
+              # address to be the one the join resolves, and rewrites only
+              # inference.url to it. Any other route is refused.
+              unbound = []
+              for key in ('openai-url', 'anthropic-url'):
+                  if key not in inference:
+                      continue
+                  route = inference[key]
+                  route = re.fullmatch(r'http://([0-9.]+)(?::[0-9]+)?(?:/\S*)?', route) if isinstance(route, str) else None
+                  try:
+                      routes.append(str(ipaddress.IPv4Address(route[1] if route else '')))
+                  except ValueError:
+                      unbound.append(f'inference.{key}')
+              if unbound:
+                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {", ".join(unbound)}; remove route overrides to use the broker defaults, or name the same broker by its tailnet IPv4 address in the route URLs; refused before the join')
+              if routes:
+                  mode = 'routed'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'url={url}\nhost={host}\nmode={mode}', file=output)
+              print(f'url={url}\nhost={host}\nmode={mode}\nroutes={" ".join(routes)}', file=output)
       - name: The key's mint time
         id: minted
         run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
@@ -617,6 +662,7 @@ jobs:
           URL: ${{ steps.endpoint.outputs.url }}
           HOST: ${{ steps.endpoint.outputs.host }}
           MODE: ${{ steps.endpoint.outputs.mode }}
+          ROUTES: ${{ steps.endpoint.outputs.routes }}
           PROXY: ${{ steps.tailnet.outputs.proxy }}
           ADDRESS: ${{ steps.tailnet.outputs.proxy-address }}
           BINARY: ${{ runner.temp }}/prose-register/agentic-job
@@ -624,8 +670,8 @@ jobs:
           BOUND: ${{ runner.temp }}/prose-register/register.toml
           META: ""
         run: |
-          import json, os, subprocess, sys
-          url, host, mode, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
+          import ipaddress, json, os, re, subprocess, sys
+          url, host, mode, routes, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'ROUTES', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
           # The agent job's: where its register job registered the run,
           # which the run token is for. The register jobs set none.
           registered = os.environ.get('REGISTERED')
@@ -636,17 +682,29 @@ jobs:
                   sys.exit(f'the tailnet join resolved {address!r} for the address {host}')
           elif mode == 'direct':
               address = ''
-          elif mode != 'named':
+          elif mode not in ('named', 'routed'):
               sys.exit(f'unknown inference endpoint mode {mode!r}')
           elif not address:
               sys.exit(f'the tailnet join resolved no address for {host}')
+          # A routed name's provider routes must name the peer the join found.
+          if any(route != address for route in routes.split()):
+              sys.exit(f'the provider routes name {routes}, not {address!r}, where the tailnet join resolved {host}; the run token goes to no other peer')
           if registered is not None and address != registered:
               sys.exit(f'the tailnet join resolved {address!r} for {host}, not {registered!r}, where the run was registered; the run token goes to no other peer')
-          if mode != 'named':
+          if mode not in ('named', 'routed'):
               bound = config
           else:
               os.chmod(binary, 0o755)
-              composed = subprocess.run([binary, 'config', '--from', config, f'--inference-address={address}'], stdout=subprocess.PIPE)
+              # The pinned --inference-address refuses provider routes. A
+              # routed name's routes already name the address: set only
+              # inference.url to it, after the range check it would make.
+              if mode == 'named':
+                  rewrite = f'--inference-address={address}'
+              elif ipaddress.IPv4Address(address) not in ipaddress.IPv4Network('100.64.0.0/10'):
+                  sys.exit(f'the tailnet join resolved {address!r} for {host}, not a tailnet IPv4 address (100.64.0.0/10)')
+              else:
+                  rewrite = '--string=inference.url=' + re.sub(r'(?<=^http://)[A-Za-z0-9.-]+', address, url, count=1)
+              composed = subprocess.run([binary, 'config', '--from', config, rewrite], stdout=subprocess.PIPE)
               if composed.returncode != 0:
                   sys.exit(f'agentic-job refused the address {address} for {host}')
               with open(bound, 'wb') as sink:
@@ -695,7 +753,7 @@ jobs:
   prose-check:
     needs: [prose-policy, prose-agent]
     if: ${{ !cancelled() && needs.prose-policy.result == 'success' && needs.prose-agent.outputs.safe-outputs-artifact-id != '' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     permissions:
       contents: read
       actions: read
@@ -742,7 +800,7 @@ jobs:
     concurrency:
       group: prose-publish-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     permissions:
       contents: read
       issues: read
