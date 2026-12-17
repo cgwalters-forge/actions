@@ -2,7 +2,7 @@
 //! inference URL the policy job recorded and use the address the join
 //! resolved for it, or pass any URL the join does not resolve through
 //! unchanged: run the actual steps offline, with a stand-in for
-//! agentic-job's `config --inference-address`.
+//! agentic-job's `config --inference-address` and `--string`.
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
@@ -117,6 +117,7 @@ fn every_join_resolves_the_policy_url_and_binds_before_use() {
             ("URL", "${{ steps.endpoint.outputs.url }}"),
             ("HOST", "${{ steps.endpoint.outputs.host }}"),
             ("MODE", "${{ steps.endpoint.outputs.mode }}"),
+            ("ROUTES", "${{ steps.endpoint.outputs.routes }}"),
             ("PROXY", "${{ steps.tailnet.outputs.proxy }}"),
             ("ADDRESS", "${{ steps.tailnet.outputs.proxy-address }}"),
         ] {
@@ -280,7 +281,10 @@ fn the_endpoint_is_an_ipv4_address_an_http_tailnet_name_or_passed_through() {
         match want {
             Some((url, host, mode)) => {
                 assert!(run.status.success(), "{config}: {stderr}");
-                assert_eq!(written, format!("url={url}\nhost={host}\nmode={mode}\n"));
+                assert_eq!(
+                    written,
+                    format!("url={url}\nhost={host}\nmode={mode}\nroutes=\n")
+                );
             }
             None => {
                 assert_eq!(run.status.code(), Some(1), "{config}: {stderr}");
@@ -292,34 +296,74 @@ fn the_endpoint_is_an_ipv4_address_an_http_tailnet_name_or_passed_through() {
 }
 
 #[test]
-fn named_bind_requires_oidc_and_no_route_overrides_before_joining() {
+fn named_bind_requires_oidc_and_only_ipv4_route_overrides_before_joining() {
     let script = script(ENDPOINT);
-    for (url, register, route, mode, error) in [
+    let named_route = format!("openai-url = '{NAMED}/v1'");
+    for (url, register, routes, want) in [
+        // A route by name would reach the broker by runner DNS.
         (
             NAMED,
             "github-oidc",
-            "openai-url",
-            "named",
-            Some("inference.openai-url"),
+            named_route.as_str(),
+            Err("inference.openai-url"),
         ),
         (
             NAMED,
             "github-oidc",
-            "anthropic-url",
-            "named",
-            Some("inference.anthropic-url"),
+            "anthropic-url = 'https://100.64.0.9/'",
+            Err("inference.anthropic-url"),
         ),
-        (NAMED, "plain", "", "named", Some("inference.register")),
-        (LITERAL, "github-oidc", "openai-url", "literal", None),
-        (DIRECT, "github-oidc", "anthropic-url", "direct", None),
+        (
+            NAMED,
+            "github-oidc",
+            "openai-url = 'http://100.64.0.9./v1'",
+            Err("inference.openai-url"),
+        ),
+        (
+            NAMED,
+            "github-oidc",
+            "openai-url = 'http://100.64.0.9/v1'\nanthropic-url = 42",
+            Err("inference.anthropic-url"),
+        ),
+        (
+            NAMED,
+            "github-oidc",
+            "openai-url = 'http://u@100.64.0.9/v1'",
+            Err("inference.openai-url"),
+        ),
+        (NAMED, "plain", "", Err("inference.register")),
+        // Routes that name the broker by tailnet IPv4 pass unchanged; the
+        // binding checks the addresses after the join.
+        (
+            NAMED,
+            "github-oidc",
+            "openai-url = 'http://100.64.0.9/v1'",
+            Ok("mode=routed\nroutes=100.64.0.9"),
+        ),
+        (
+            NAMED,
+            "github-oidc",
+            "openai-url = 'http://100.64.0.9:8080/v1'\nanthropic-url = 'http://100.64.0.8/'",
+            Ok("mode=routed\nroutes=100.64.0.9 100.64.0.8"),
+        ),
+        (NAMED, "github-oidc", "", Ok("mode=named\nroutes=")),
+        (
+            LITERAL,
+            "github-oidc",
+            "openai-url = 'http://broker.example.ts.net/v1'",
+            Ok("mode=literal\nroutes="),
+        ),
+        (
+            DIRECT,
+            "github-oidc",
+            "anthropic-url = 'https://broker.example.org/v1'",
+            Ok("mode=direct\nroutes="),
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let output = dir.path().join("output");
-        let mut toml = format!("[inference]\nurl = '{url}'\nregister = '{register}'\n");
-        if !route.is_empty() {
-            toml.push_str(&format!("{route} = '{url}/provider'\n"));
-        }
+        let toml = format!("[inference]\nurl = '{url}'\nregister = '{register}'\n{routes}\n");
         fs::write(&config, &toml).unwrap();
         let result = Command::new("python3")
             .args(["-c", &script])
@@ -328,20 +372,23 @@ fn named_bind_requires_oidc_and_no_route_overrides_before_joining() {
             .output()
             .expect("python3");
         let stderr = String::from_utf8_lossy(&result.stderr);
-        if let Some(error) = error {
-            assert_eq!(result.status.code(), Some(1), "{toml}: {stderr}");
-            assert!(
-                stderr.contains(error) && stderr.contains("refused before the join"),
-                "{stderr}"
-            );
-            assert!(!output.exists(), "{toml}");
-        } else {
-            assert!(result.status.success(), "{toml}: {stderr}");
-            assert!(
-                fs::read_to_string(output)
-                    .unwrap()
-                    .ends_with(&format!("\nmode={mode}\n"))
-            );
+        match want {
+            Err(error) => {
+                assert_eq!(result.status.code(), Some(1), "{toml}: {stderr}");
+                assert!(
+                    stderr.contains(error) && stderr.contains("refused before the join"),
+                    "{stderr}"
+                );
+                assert!(!output.exists(), "{toml}");
+            }
+            Ok(tail) => {
+                assert!(result.status.success(), "{toml}: {stderr}");
+                let written = fs::read_to_string(output).unwrap();
+                assert!(
+                    written.ends_with(&format!("\n{tail}\n")),
+                    "{toml}: {written}"
+                );
+            }
         }
         assert_eq!(fs::read_to_string(config).unwrap(), toml);
     }
@@ -358,6 +405,8 @@ echo "composed for $4"
 struct Case {
     url: &'static str,
     mode: &'static str,
+    /// The endpoint step's IPv4 hosts of the provider routes.
+    routes: &'static str,
     proxy: &'static str,
     address: &'static str,
     refuse: bool,
@@ -376,6 +425,7 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
     let case = |url, mode, proxy, address, want| Case {
         url,
         mode,
+        routes: "",
         proxy,
         address,
         refuse: false,
@@ -498,12 +548,87 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
                 Err("not '', where the run was registered"),
             )
         },
+        // A name whose provider routes name its peer's address: only its
+        // URL is set to that address, through agentic-job.
+        Case {
+            routes: "100.64.0.9 100.64.0.9",
+            ..case(
+                NAMED,
+                "routed",
+                NAMED,
+                "100.64.0.9",
+                Ok("composed for --string=inference.url=http://100.64.0.9:8080\n"),
+            )
+        },
+        Case {
+            routes: "100.64.0.9",
+            ..case(
+                "http://BROKER.example.ts.net.:018080/v1",
+                "routed",
+                "http://BROKER.example.ts.net.:018080/v1",
+                "100.64.0.9",
+                Ok("composed for --string=inference.url=http://100.64.0.9:018080/v1\n"),
+            )
+        },
+        // Only a tailnet address, as `--inference-address` would check.
+        Case {
+            routes: "8.8.8.8",
+            ..case(
+                NAMED,
+                "routed",
+                NAMED,
+                "8.8.8.8",
+                Err("resolved '8.8.8.8' for broker.example.ts.net, not a tailnet IPv4 address"),
+            )
+        },
+        Case {
+            routes: "100.64.0.9 100.64.0.8",
+            ..case(
+                NAMED,
+                "routed",
+                NAMED,
+                "100.64.0.9",
+                Err("the provider routes name 100.64.0.9 100.64.0.8, not '100.64.0.9'"),
+            )
+        },
+        Case {
+            routes: "100.64.0.9",
+            ..case(
+                NAMED,
+                "routed",
+                NAMED,
+                "",
+                Err("resolved no address for broker.example.ts.net"),
+            )
+        },
+        Case {
+            routes: "100.64.0.9",
+            registered: Some("100.64.0.8"),
+            ..case(
+                NAMED,
+                "routed",
+                NAMED,
+                "100.64.0.9",
+                Err("not '100.64.0.8', where the run was registered"),
+            )
+        },
         // agentic-job's refusals (another registration, anthropic-url) fail it.
         Case {
             refuse: true,
             ..case(
                 NAMED,
                 "named",
+                NAMED,
+                "100.64.0.9",
+                Err("agentic-job refused the address 100.64.0.9"),
+            )
+        },
+        Case {
+            routes: "100.64.0.9",
+            refuse: true,
+            ..case(
+                NAMED,
+                "routed",
                 NAMED,
                 "100.64.0.9",
                 Err("agentic-job refused the address 100.64.0.9"),
@@ -543,6 +668,7 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
                 .env("URL", case.url)
                 .env("HOST", host)
                 .env("MODE", case.mode)
+                .env("ROUTES", case.routes)
                 .env("PROXY", case.proxy)
                 .env("ADDRESS", case.address)
                 .env("BINARY", &binary)
@@ -561,10 +687,10 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
             match case.want {
                 Ok(want) => {
                     assert!(run.status.success(), "{label}: {stderr}");
-                    let path = if case.mode != "named" {
-                        &config
-                    } else {
+                    let path = if ["named", "routed"].contains(&case.mode) {
                         &bound
+                    } else {
+                        &config
                     };
                     assert_eq!(
                         written,
@@ -580,18 +706,23 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
                     assert!(written.is_empty(), "{label}: {written}");
                 }
             }
-            let named = case.mode == "named"
+            let named = ["named", "routed"].contains(&case.mode)
                 && !case.address.is_empty()
                 && case.proxy == case.url
+                && case.routes.split_whitespace().all(|r| r == case.address)
+                && (case.want.is_ok() || case.refuse)
                 && registered.is_none_or(|r| r == case.address);
             if named {
+                // A routed name's URL, with the address for its host.
+                let rewrite = if case.mode == "routed" {
+                    let url = case.url.replacen(host, case.address, 1);
+                    format!("--string=inference.url={url}")
+                } else {
+                    format!("--inference-address={}", case.address)
+                };
                 assert_eq!(
                     fs::read_to_string(&log).unwrap(),
-                    format!(
-                        "config\n--from\n{}\n--inference-address={}\n",
-                        config.display(),
-                        case.address
-                    ),
+                    format!("config\n--from\n{}\n{rewrite}\n", config.display()),
                     "{label}"
                 );
             } else {
@@ -607,4 +738,99 @@ fn binding_passes_an_ipv4_or_other_url_through_and_composes_a_name() {
             assert_eq!(recorded, want, "{label}");
         }
     }
+}
+
+/// Runs a step's script with ENV, returning its outputs or its error.
+fn run_step(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output");
+    fs::write(&output, "").unwrap();
+    let run = Command::new("python3")
+        .args(["-c", script])
+        .envs(env.iter().copied())
+        .env("GITHUB_OUTPUT", &output)
+        .output()
+        .expect("python3");
+    if run.status.success() {
+        Ok(fs::read_to_string(&output).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&run.stderr).into_owned())
+    }
+}
+
+// actions#349: an HTTP .ts.net broker with an explicit provider route to
+// the same broker's tailnet IPv4 address, and egress to it, registers and
+// runs at that address, never the name through runner DNS: only its URL is
+// set (`config --string`), since `--inference-address` refuses provider
+// routes.
+#[test]
+fn a_named_broker_with_a_same_broker_ipv4_route_binds_its_url() {
+    let (endpoint, bind) = (script(ENDPOINT), script(BIND));
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let policy = format!(
+        "[inference]\nurl = \"{NAMED}\"\nregister = \"github-oidc\"\n\
+         openai-url = \"http://100.64.0.9:8080/v1\"\n\n\
+         [egress]\ndirect = [\"http://100.64.0.9:8080\"]\n"
+    );
+    fs::write(&config, &policy).unwrap();
+    let config = config.to_str().unwrap();
+    let outputs = run_step(&endpoint, &[("CONFIG", config)]).unwrap();
+    let output = |key: &str| {
+        outputs
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key} in {outputs}"))
+            .to_owned()
+    };
+    assert_eq!(output("mode"), "routed");
+    assert_eq!(output("routes"), "100.64.0.9");
+    let meta = dir.path().join("meta.json");
+    fs::write(&meta, r#"{"item": "x"}"#).unwrap();
+    let meta = meta.to_str().unwrap();
+    // Sets the one string it is given, as the configuration's only line.
+    let binary = dir.path().join("agentic-job");
+    fs::write(
+        &binary,
+        "#!/bin/sh\nprintf 'url = \"%s\"\\n' \"${4#--string=inference.url=}\"\n",
+    )
+    .unwrap();
+    let bound = dir.path().join("bound.toml");
+    let (url, host, mode, routes) = (
+        output("url"),
+        output("host"),
+        output("mode"),
+        output("routes"),
+    );
+    // The register job, then the agent job, whose join found the same peer.
+    for (registered, meta) in [(None, ""), (Some("100.64.0.9"), meta)] {
+        let mut env = vec![
+            ("URL", url.as_str()),
+            ("HOST", host.as_str()),
+            ("MODE", mode.as_str()),
+            ("ROUTES", routes.as_str()),
+            ("PROXY", NAMED),
+            ("ADDRESS", "100.64.0.9"),
+            ("BINARY", binary.to_str().unwrap()),
+            ("CONFIG", config),
+            ("BOUND", bound.to_str().unwrap()),
+            ("META", meta),
+        ];
+        env.extend(registered.map(|r| ("REGISTERED", r)));
+        assert_eq!(
+            run_step(&bind, &env).unwrap(),
+            format!("config={}\naddress=100.64.0.9\n", bound.display())
+        );
+        assert_eq!(
+            fs::read_to_string(&bound).unwrap(),
+            "url = \"http://100.64.0.9:8080\"\n"
+        );
+    }
+    assert_eq!(fs::read_to_string(config).unwrap(), policy);
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(meta).unwrap()).unwrap();
+    assert_eq!(
+        recorded,
+        serde_json::json!({"item": "x", "inference_address": "100.64.0.9"})
+    );
 }

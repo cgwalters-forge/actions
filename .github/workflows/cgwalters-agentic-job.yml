@@ -146,14 +146,16 @@ on:
         description: "The most inference requests the run may make, 1 to 1000"
         type: string
         default: "400"
-      # Kept so callers get a refusal here rather than from GitHub. Separate
-      # from `kind: session`, the repository-triage profile.
+      # A listening run (agentic-job's specs/session.md), off by default and
+      # never for review or artifact-only research. Separate from `kind:
+      # session`, the repository-triage profile. Who may attach is the
+      # caller configuration's `[session]` table, which can also set listen.
       session:
-        description: "Refused until listening sessions have a separate credential boundary"
+        description: "After the task's turn, wait for the operator's prompts over the tailnet; not for review or research-artifact-only"
         type: boolean
         default: false
       idle-minutes:
-        description: "Refused unless empty, as session is"
+        description: "With session: minutes to wait for the next prompt, 1 to 60; empty for agentic-job's default of 10"
         type: string
         default: ""
       runner:
@@ -360,8 +362,16 @@ jobs:
             if (process.env.ITEM_REPO && ['review', 'fix'].includes(profile)) {
               throw new Error('item-repo is not for review or fix');
             }
-            if (process.env.SESSION === 'true' || process.env.IDLE_MINUTES !== '') {
-              throw new Error('session and idle-minutes are refused: listening sessions require a separate credential boundary');
+            // Whoever attaches can take the agent job's token, read-only by
+            // agentic-job's job contract; every write stays in apply.
+            const session = process.env.SESSION === 'true';
+            const idle = process.env.IDLE_MINUTES;
+            if (session && (profile === 'review' || artifactOnly)) {
+              throw new Error('session is not for review or research-artifact-only');
+            }
+            if (idle !== '' && !session) throw new Error('idle-minutes requires session');
+            if (idle !== '' && (!/^[1-9][0-9]?$/.test(idle) || Number(idle) > 60)) {
+              throw new Error('idle-minutes must be an integer from 1 to 60');
             }
             // What needed the sandbox user, refused before anything is
             // provisioned: the runner is the only agent user since
@@ -620,7 +630,7 @@ jobs:
   # on no event here.
   policy:
     needs: target
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     # The write scopes are for the notify job alone, which posts the one
     # status comment; the policy job itself downscopes to read. The apply
     # token lets notify post it on an item of another repository, which the
@@ -686,7 +696,12 @@ jobs:
       issue: ${{ inputs.item }}
       apply-environment: ${{ inputs.kind != 'review' && !inputs.research-artifact-only && (inputs.apply-environment || vars.APPLY_ENVIRONMENT) || '' }}
       budget: ${{ inputs.kind == 'review' && '500' || inputs.budget }}
-      timeout: '75'
+      # Match cgwalters-agent.yml's non-prose job limit. Policy gives the
+      # agent half that time by default (agentic-job#5174).
+      job-timeout-minutes: 360
+      # Checked in the target job; a review never listens.
+      session: ${{ inputs.kind != 'review' && inputs.session }}
+      idle-minutes: ${{ inputs.kind != 'review' && inputs.idle-minutes || '' }}
       # Keep the finished work of a run that stops on its budget, except for
       # fix, a review or PR triage, whose partial result is not worth applying.
       apply-partial: ${{ !inputs.research-artifact-only && (inputs.kind == 'implement' || inputs.kind == 'research' || (inputs.kind == 'triage' && needs.target.outputs.item-kind == 'issue') || inputs.kind == 'session') }}
@@ -802,16 +817,32 @@ jobs:
               # names its host, keeps that name: agentic-job reaches it as
               # before, and the join does not resolve it.
               mode = 'named' if scheme == 'http' and host.endswith('.ts.net') else 'direct'
+          routes = []
           if mode == 'named':
               # Match the pinned --inference-address contract before the
               # join. It replaces only inference.url, not provider routes.
               if inference.get('register') != 'github-oidc':
                   sys.exit('binding an HTTP .ts.net broker requires inference.register = "github-oidc"; refused before the join')
-              overrides = ', '.join(f'inference.{key}' for key in ('openai-url', 'anthropic-url') if key in inference)
-              if overrides:
-                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {overrides}; remove route overrides to use the broker defaults, or configure the same broker by tailnet IPv4 in the base and route URLs; refused before the join')
+              # Provider routes that already name the broker by its tailnet
+              # IPv4 address need no rewriting: the binding requires that
+              # address to be the one the join resolves, and rewrites only
+              # inference.url to it. Any other route is refused.
+              unbound = []
+              for key in ('openai-url', 'anthropic-url'):
+                  if key not in inference:
+                      continue
+                  route = inference[key]
+                  route = re.fullmatch(r'http://([0-9.]+)(?::[0-9]+)?(?:/\S*)?', route) if isinstance(route, str) else None
+                  try:
+                      routes.append(str(ipaddress.IPv4Address(route[1] if route else '')))
+                  except ValueError:
+                      unbound.append(f'inference.{key}')
+              if unbound:
+                  sys.exit(f'binding an HTTP .ts.net broker cannot rewrite {", ".join(unbound)}; remove route overrides to use the broker defaults, or name the same broker by its tailnet IPv4 address in the route URLs; refused before the join')
+              if routes:
+                  mode = 'routed'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'url={url}\nhost={host}\nmode={mode}', file=output)
+              print(f'url={url}\nhost={host}\nmode={mode}\nroutes={" ".join(routes)}', file=output)
       # Before minting, so that the agent job's expiry check errs early.
       - name: The key's mint time
         id: minted
@@ -836,8 +867,9 @@ jobs:
       # itself, and the configuration is the policy's, unchanged; a name to
       # its tailnet address, which agentic-job's `config --inference-address`
       # puts in a job-local copy (as its prepare action does), never a
-      # lookup in the runner's DNS; any other URL's configuration is the
-      # policy's, unchanged. The policy upload stays as policy wrote it.
+      # lookup in the runner's DNS, also when its provider routes already
+      # name that address; any other URL's configuration is the policy's,
+      # unchanged. The policy upload stays as policy wrote it.
       # The address registered at goes to the agent job, whose join must
       # resolve the same before its `run` uses the run token.
       - name: Bind the run to the joined inference endpoint
@@ -847,6 +879,7 @@ jobs:
           URL: ${{ steps.endpoint.outputs.url }}
           HOST: ${{ steps.endpoint.outputs.host }}
           MODE: ${{ steps.endpoint.outputs.mode }}
+          ROUTES: ${{ steps.endpoint.outputs.routes }}
           PROXY: ${{ steps.tailnet.outputs.proxy }}
           ADDRESS: ${{ steps.tailnet.outputs.proxy-address }}
           BINARY: ${{ runner.temp }}/agentic-job/agentic-job
@@ -854,8 +887,8 @@ jobs:
           BOUND: ${{ runner.temp }}/agentic-job/register.toml
           META: ""
         run: |
-          import json, os, subprocess, sys
-          url, host, mode, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
+          import ipaddress, json, os, re, subprocess, sys
+          url, host, mode, routes, proxy, address, binary, config, bound, meta = (os.environ[k] for k in ('URL', 'HOST', 'MODE', 'ROUTES', 'PROXY', 'ADDRESS', 'BINARY', 'CONFIG', 'BOUND', 'META'))
           # The agent job's: where its register job registered the run,
           # which the run token is for. The register jobs set none.
           registered = os.environ.get('REGISTERED')
@@ -866,17 +899,29 @@ jobs:
                   sys.exit(f'the tailnet join resolved {address!r} for the address {host}')
           elif mode == 'direct':
               address = ''
-          elif mode != 'named':
+          elif mode not in ('named', 'routed'):
               sys.exit(f'unknown inference endpoint mode {mode!r}')
           elif not address:
               sys.exit(f'the tailnet join resolved no address for {host}')
+          # A routed name's provider routes must name the peer the join found.
+          if any(route != address for route in routes.split()):
+              sys.exit(f'the provider routes name {routes}, not {address!r}, where the tailnet join resolved {host}; the run token goes to no other peer')
           if registered is not None and address != registered:
               sys.exit(f'the tailnet join resolved {address!r} for {host}, not {registered!r}, where the run was registered; the run token goes to no other peer')
-          if mode != 'named':
+          if mode not in ('named', 'routed'):
               bound = config
           else:
               os.chmod(binary, 0o755)
-              composed = subprocess.run([binary, 'config', '--from', config, f'--inference-address={address}'], stdout=subprocess.PIPE)
+              # The pinned --inference-address refuses provider routes. A
+              # routed name's routes already name the address: set only
+              # inference.url to it, after the range check it would make.
+              if mode == 'named':
+                  rewrite = f'--inference-address={address}'
+              elif ipaddress.IPv4Address(address) not in ipaddress.IPv4Network('100.64.0.0/10'):
+                  sys.exit(f'the tailnet join resolved {address!r} for {host}, not a tailnet IPv4 address (100.64.0.0/10)')
+              else:
+                  rewrite = '--string=inference.url=' + re.sub(r'(?<=^http://)[A-Za-z0-9.-]+', address, url, count=1)
+              composed = subprocess.run([binary, 'config', '--from', config, rewrite], stdout=subprocess.PIPE)
               if composed.returncode != 0:
                   sys.exit(f'agentic-job refused the address {address} for {host}')
               with open(bound, 'wb') as sink:
@@ -923,6 +968,10 @@ jobs:
       inference-address: ${{ needs.register.outputs.inference-address }}
       # Head code can exfiltrate even a read-only token: a review gets none.
       github-reads: ${{ inputs.kind != 'review' }}
+      # Whether the caller configuration may listen, as the target job
+      # admits the `session` input: an artifact-only run's output can feed
+      # a privileged executor.
+      listen: ${{ inputs.kind != 'review' && !inputs.research-artifact-only }}
 
   check:
     needs: [policy, agent]
@@ -942,7 +991,7 @@ jobs:
       actions: read
       id-token: write
     # No secret crosses this boundary.
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -1096,7 +1145,7 @@ jobs:
     # Reviews publish only through checked submit, never through the PAT or
     # as an unbound comment. The reusable apply concludes even on check refusal.
     if: ${{ always() && inputs.kind != 'review' && !inputs.research-artifact-only && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@818befc5ad0463a59f0706bacd294ce63ed1e12e # v0.6.20
+    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@597ef5d517f7141584dad949e29ca3b35b82b212 # v0.6.24
     # The caller's token for applying, under the generic name both workflows
     # declare: only the apply job reads it, in the environment
     # `apply-environment` names. Named, never inherited. No repository
