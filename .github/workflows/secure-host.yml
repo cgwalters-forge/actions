@@ -31,7 +31,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@4c8a7f3104f1e90be1f889aab8466ef2b3262644 # v0.6.30
+    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@0d49e64a20f6bf0292cb51546078a471d16ccfaf # v0.6.31
     with:
       id: wrapper-smoke
       runner: '"ubuntu-26.04"'
@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cgwalters-forge/agentic-job
-          ref: 4c8a7f3104f1e90be1f889aab8466ef2b3262644 # v0.6.30
+          ref: 0d49e64a20f6bf0292cb51546078a471d16ccfaf # v0.6.31
           path: .agentic-job-source
           persist-credentials: false
       - uses: ./.agentic-job-source/prepare
@@ -102,7 +102,7 @@ jobs:
           python3 -c 'import sys, tomllib; c = tomllib.load(open(sys.argv[1], "rb")); print("egress=" + ("write-policy" if c.get("egress", {}).get("write-policy", False) else "off"))' "$RUNNER_TEMP/agentic-job-host.toml" >> "$GITHUB_OUTPUT"
       - name: Prepare the agents and trusted helper
         run: sudo /usr/local/bin/agentic-job sandbox prepare --config "$RUNNER_TEMP/agentic-job-host.toml"
-      - uses: cgwalters-forge/actions/secure-host@072e07f202531592b3cb819751a3f788a24fe7dc # from main
+      - uses: cgwalters-forge/actions/secure-host@b0188e85c5e6e96c6d998130e88ace308c60dd06 # from main
         with:
           config: ${{ runner.temp }}/agentic-job-host.toml
           egress: ${{ steps.host-config.outputs.egress }}
@@ -148,7 +148,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@4c8a7f3104f1e90be1f889aab8466ef2b3262644 # v0.6.30
+    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@0d49e64a20f6bf0292cb51546078a471d16ccfaf # v0.6.31
     with:
       policy: ${{ toJSON(needs.wrapper-policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.wrapper-runner.outputs.safe-outputs-artifact-id }}
@@ -405,7 +405,7 @@ jobs:
       # Its post step runs after the job's last step and fails the job if
       # a route is open.
       - name: The JavaScript action main and post steps are confined
-        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@4c8a7f3104f1e90be1f889aab8466ef2b3262644 # v0.6.30
+        uses: cgwalters-forge/agentic-job/.github/actions/confine-probe@0d49e64a20f6bf0292cb51546078a471d16ccfaf # v0.6.31
 
   # The runner's Worker, exempt from the runner-read rule, still ends the
   # process confined left running, and logs so; read as data.
